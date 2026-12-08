@@ -344,6 +344,152 @@ export function adminUndoDelivery(params: {
   return { updatedParticipant, logEntry };
 }
 
+export type OrganizerUndoResult =
+  | {
+      ok: true;
+      updatedParticipant: Participant;
+      updatedOrganizer: Organizer;
+      logEntry: ActivityLog;
+    }
+  | {
+      ok: false;
+      reason: 'organizer_frozen' | 'not_delivered';
+    };
+
+export function organizerUndoDelivery(params: {
+  eventId: string;
+  participant: Participant;
+  organizer: Organizer;
+  item: DeliverableItem;
+  displayFields: string[];
+  nameField?: string;
+  nowIso?: string;
+  viaOffline?: boolean;
+  clientDeliveredAt?: string;
+  deviceId?: string;
+}): OrganizerUndoResult {
+  const {
+    eventId,
+    participant,
+    organizer,
+    item,
+    displayFields,
+    nameField,
+    viaOffline,
+    clientDeliveredAt,
+    deviceId,
+  } = params;
+  const nowIso = params.nowIso ?? new Date().toISOString();
+
+  if (!organizer.isActive) {
+    return { ok: false, reason: 'organizer_frozen' };
+  }
+
+  if (participant.deliveries?.[item.id]?.status !== 'delivered') {
+    return { ok: false, reason: 'not_delivered' };
+  }
+
+  const nextDeliveries = { ...participant.deliveries };
+  delete nextDeliveries[item.id];
+
+  const updatedParticipant: Participant = {
+    ...participant,
+    deliveries: nextDeliveries,
+  };
+
+  const updatedOrganizer: Organizer = {
+    ...organizer,
+    deliveredCount: Math.max(0, (organizer.deliveredCount || 0) - 1),
+  };
+
+  const logEntry: ActivityLog = {
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    eventId,
+    participantName: extractParticipantDisplayName(participant, displayFields, nameField),
+    barcode: participant.barcode,
+    itemId: item.id,
+    itemName: item.name,
+    organizerId: organizer.id,
+    organizerName: organizer.name,
+    action: 'undone',
+    timestamp: nowIso,
+    viaOffline: Boolean(viaOffline),
+    clientDeliveredAt: clientDeliveredAt ?? nowIso,
+    ...(deviceId ? { deviceId } : {}),
+  };
+
+  return { ok: true, updatedParticipant, updatedOrganizer, logEntry };
+}
+
+export interface ParticipantFieldEntry {
+  key: string;
+  label: string;
+  value: string;
+  isHighlight: boolean;
+}
+
+const PRIMARY_HINT_REGEX =
+  /مقاس|size|t[\s\-_]*shirt|تيشيرت|صدر|bib|مسافة|distance|category|فئة|wave|مجموعة/i;
+
+export function suggestDefaultPrimaryFields(fields: string[]): string[] {
+  const hinted = fields.filter((f) => PRIMARY_HINT_REGEX.test(f));
+  if (hinted.length > 0) {
+    return hinted.slice(0, 3);
+  }
+  return fields.slice(0, 2);
+}
+
+export function partitionParticipantDisplayFields(
+  participant: Participant,
+  event: Pick<MarathonEvent, 'displayFields' | 'primaryDisplayFields' | 'displayLabels' | 'nameField'>
+): {
+  displayName: string;
+  primaryFields: ParticipantFieldEntry[];
+  extraFields: ParticipantFieldEntry[];
+} {
+  const displayName = extractParticipantDisplayName(
+    participant,
+    event.displayFields,
+    event.nameField
+  );
+
+  const dynamicEntries = participant.dynamicData ?? {};
+  const rawPool =
+    event.displayFields.length > 0
+      ? [...event.displayFields, ...(event.primaryDisplayFields ?? [])]
+      : Object.keys(dynamicEntries);
+
+  const seen = new Set<string>();
+  const validKeys: string[] = [];
+  for (const key of rawPool) {
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const rawVal = dynamicEntries[key];
+    const trimmed = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
+    if (!trimmed) continue;
+    if (key === event.nameField || trimmed === displayName) continue;
+    validKeys.push(key);
+  }
+
+  const primaryKeyList = Array.isArray(event.primaryDisplayFields)
+    ? event.primaryDisplayFields
+    : suggestDefaultPrimaryFields(validKeys);
+
+  const primarySet = new Set(primaryKeyList);
+
+  const toEntry = (key: string): ParticipantFieldEntry => ({
+    key,
+    label: event.displayLabels?.[key] || key,
+    value: String(dynamicEntries[key]).trim(),
+    isHighlight: /مقاس|size|t[\s\-_]*shirt|تيشيرت|صدر|bib/i.test(key),
+  });
+
+  const primaryFields = validKeys.filter((k) => primarySet.has(k)).map(toEntry);
+  const extraFields = validKeys.filter((k) => !primarySet.has(k)).map(toEntry);
+
+  return { displayName, primaryFields, extraFields };
+}
+
 function getEffectiveLogTimeMs(log: ActivityLog): number {
   const raw = log.clientDeliveredAt || log.timestamp;
   const ms = Date.parse(raw);
@@ -509,11 +655,15 @@ export function autoSuggestColumnMapping(headers: string[]): ColumnMapping {
     displayLabels[field] = field;
   }
 
+  const nonNameDisplay = fallbackDisplay.filter((f) => f !== nameField);
+  const primaryDisplayFields = suggestDefaultPrimaryFields(nonNameDisplay);
+
   return {
     barcodeField,
     nameField,
     searchFields: searchFields.length > 0 ? searchFields : cleanHeaders.slice(0, 3),
     displayFields: fallbackDisplay,
+    primaryDisplayFields,
     displayLabels,
   };
 }

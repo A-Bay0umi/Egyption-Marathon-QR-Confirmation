@@ -43,7 +43,7 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'name', 'date', 'isActive', 'registrationStatus', 'registrationOpensAt', 'registrationClosesAt',
         'sheetsWebhookUrl', 'sheetsWebhookSecret', 'sheetsAutoSync', 'sheetsColumns', 'sheetsColorRules',
-        'deliverableItems', 'displayFields', 'displayLabels', 'nameField', 'searchFields', 'totalParticipants', 'ownerUid', 'createdAt'
+        'deliverableItems', 'displayFields', 'primaryDisplayFields', 'displayLabels', 'nameField', 'searchFields', 'totalParticipants', 'ownerUid', 'createdAt'
       ]) &&
       isValidId(data.id) &&
       data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
@@ -59,6 +59,7 @@ service cloud.firestore {
       (!('sheetsColorRules' in data) || (data.sheetsColorRules is list && data.sheetsColorRules.size() <= 20 && (data.sheetsColorRules.size() == 0 || data.sheetsColorRules[0] is map))) &&
       data.deliverableItems is list && data.deliverableItems.size() <= 20 &&
       data.displayFields is list && data.displayFields.size() <= 20 &&
+      (!('primaryDisplayFields' in data) || (data.primaryDisplayFields is list && data.primaryDisplayFields.size() <= 20 && (data.primaryDisplayFields.size() == 0 || data.primaryDisplayFields[0] is string))) &&
       (!('displayLabels' in data) || data.displayLabels is map) &&
       (!('nameField' in data) || (data.nameField is string && data.nameField.size() <= 120)) &&
       data.searchFields is list && data.searchFields.size() <= 10 &&
@@ -152,7 +153,7 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'date', 'isActive', 'registrationStatus', 'registrationOpensAt', 'registrationClosesAt',
           'sheetsWebhookUrl', 'sheetsWebhookSecret', 'sheetsAutoSync', 'sheetsColumns', 'sheetsColorRules',
-          'deliverableItems', 'displayFields', 'displayLabels', 'nameField', 'searchFields', 'totalParticipants'
+          'deliverableItems', 'displayFields', 'primaryDisplayFields', 'displayLabels', 'nameField', 'searchFields', 'totalParticipants'
         ]);
       allow delete: if isValidId(eventId);
 

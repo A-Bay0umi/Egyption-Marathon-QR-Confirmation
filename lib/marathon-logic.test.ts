@@ -11,6 +11,8 @@ import {
   isPrerequisiteMet,
   matchesSearchQuery,
   normalizeBarcode,
+  organizerUndoDelivery,
+  partitionParticipantDisplayFields,
   wouldCreateDependencyCycle,
 } from './marathon-logic';
 import {
@@ -468,6 +470,132 @@ test('detectDeliveryConflicts detects duplicate offline deliveries, ignores undo
   assert.equal(tripleConflicts[0].deliveries[1].organizerId, 'org_2');
   assert.equal(tripleConflicts[0].deliveries[2].organizerId, 'org_3');
 });
+
+test('organizerUndoDelivery reverses a fresh delivery, clamps organizer count >= 0, and guards frozen or undelivered states', () => {
+  const deliveredParticipant: Participant = {
+    ...sampleParticipant,
+    deliveries: {
+      tshirt: {
+        status: 'delivered',
+        deliveredByOrganizerId: 'org_1',
+        deliveredByOrganizerName: 'أحمد حسن',
+        deliveredAt: '2026-12-01T09:00:00Z',
+      },
+    },
+  };
+
+  const undone = organizerUndoDelivery({
+    eventId: 'evt_1',
+    participant: deliveredParticipant,
+    organizer: sampleOrganizer,
+    item: tshirtItem,
+    displayFields: ['الاسم', 'مقاس التيشيرت'],
+    nowIso: '2026-12-01T09:00:05Z',
+  });
+  assert.equal(undone.ok, true);
+  if (undone.ok) {
+    assert.equal(undone.updatedParticipant.deliveries.tshirt, undefined);
+    assert.equal(undone.updatedOrganizer.deliveredCount, 9);
+    assert.equal(undone.logEntry.action, 'undone');
+    assert.equal(undone.logEntry.organizerId, 'org_1');
+  }
+
+  // Clamps deliveredCount safely at 0
+  const zeroCountUndo = organizerUndoDelivery({
+    eventId: 'evt_1',
+    participant: deliveredParticipant,
+    organizer: { ...sampleOrganizer, deliveredCount: 0 },
+    item: tshirtItem,
+    displayFields: ['الاسم'],
+  });
+  assert.equal(zeroCountUndo.ok, true);
+  if (zeroCountUndo.ok) {
+    assert.equal(zeroCountUndo.updatedOrganizer.deliveredCount, 0);
+  }
+
+  // Frozen organizer cannot undo
+  const frozenUndo = organizerUndoDelivery({
+    eventId: 'evt_1',
+    participant: deliveredParticipant,
+    organizer: { ...sampleOrganizer, isActive: false },
+    item: tshirtItem,
+    displayFields: ['الاسم'],
+  });
+  assert.equal(frozenUndo.ok, false);
+  if (!frozenUndo.ok) {
+    assert.equal(frozenUndo.reason, 'organizer_frozen');
+  }
+
+  // Undelivered item returns not_delivered
+  const notDeliveredUndo = organizerUndoDelivery({
+    eventId: 'evt_1',
+    participant: sampleParticipant,
+    organizer: sampleOrganizer,
+    item: tshirtItem,
+    displayFields: ['الاسم'],
+  });
+  assert.equal(notDeliveredUndo.ok, false);
+  if (!notDeliveredUndo.ok) {
+    assert.equal(notDeliveredUndo.reason, 'not_delivered');
+  }
+});
+
+test('partitionParticipantDisplayFields splits basic vs extra fields cleanly and preserves legacy fallback', () => {
+  const runner: Participant = {
+    barcode: 'SHARM-77',
+    searchKeywords: [],
+    dynamicData: {
+      'Full Name': 'Nadia Karim',
+      'Bib Num': '77',
+      'T-Shirt Size': 'M',
+      'Ticket Category': '21K',
+      Phone: '01099887766',
+    },
+    deliveries: {},
+  };
+
+  // Explicit admin selection: primary = Bib Num + T-Shirt Size; extra = Ticket Category + Phone
+  const partitioned = partitionParticipantDisplayFields(runner, {
+    nameField: 'Full Name',
+    displayFields: ['Bib Num', 'T-Shirt Size', 'Ticket Category', 'Phone'],
+    primaryDisplayFields: ['Bib Num', 'T-Shirt Size'],
+    displayLabels: { 'T-Shirt Size': 'المقاس', 'Bib Num': 'رقم الصدر' },
+  });
+  assert.equal(partitioned.displayName, 'Nadia Karim');
+  assert.deepEqual(
+    partitioned.primaryFields.map((f) => [f.key, f.label, f.value, f.isHighlight]),
+    [
+      ['Bib Num', 'رقم الصدر', '77', true],
+      ['T-Shirt Size', 'المقاس', 'M', true],
+    ]
+  );
+  assert.deepEqual(
+    partitioned.extraFields.map((f) => [f.key, f.value]),
+    [
+      ['Ticket Category', '21K'],
+      ['Phone', '01099887766'],
+    ]
+  );
+
+  // Legacy event without primaryDisplayFields defaults sensibly without duplicating nameField
+  const legacy = partitionParticipantDisplayFields(runner, {
+    nameField: 'Full Name',
+    displayFields: ['Full Name', 'Bib Num', 'T-Shirt Size', 'Ticket Category', 'Phone'],
+  });
+  assert.equal(legacy.primaryFields.some((f) => f.key === 'Full Name'), false);
+  assert.equal(legacy.primaryFields.length > 0, true);
+  assert.equal(legacy.extraFields.some((f) => f.key === 'Phone'), true);
+
+  // Explicitly empty primaryDisplayFields puts all non-name fields into extra
+  const allExtra = partitionParticipantDisplayFields(runner, {
+    nameField: 'Full Name',
+    displayFields: ['Bib Num', 'Phone'],
+    primaryDisplayFields: [],
+  });
+  assert.equal(allExtra.primaryFields.length, 0);
+  assert.equal(allExtra.extraFields.length, 2);
+});
+
 
 
 

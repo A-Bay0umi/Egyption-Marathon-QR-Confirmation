@@ -31,6 +31,7 @@ import {
   attemptLocalDelivery,
   generateSearchKeywords,
   normalizeBarcode,
+  organizerUndoDelivery,
 } from './marathon-logic';
 import type {
   ActivityLog,
@@ -112,6 +113,9 @@ function mapEventDoc(id: string, data: Record<string, unknown>): MarathonEvent {
       ? (data.deliverableItems as DeliverableItem[])
       : [],
     displayFields: Array.isArray(data.displayFields) ? (data.displayFields as string[]) : [],
+    primaryDisplayFields: Array.isArray(data.primaryDisplayFields)
+      ? (data.primaryDisplayFields as string[])
+      : undefined,
     displayLabels:
       data.displayLabels && typeof data.displayLabels === 'object'
         ? (data.displayLabels as Record<string, string>)
@@ -535,6 +539,7 @@ export async function updateEventDoc(
       | 'date'
       | 'deliverableItems'
       | 'displayFields'
+      | 'primaryDisplayFields'
       | 'displayLabels'
       | 'nameField'
       | 'searchFields'
@@ -552,6 +557,22 @@ export async function updateEventDoc(
 ): Promise<void> {
   const { db } = getFirebaseServices();
   const cleanPatch: Record<string, unknown> = { ...patch };
+  if ('primaryDisplayFields' in patch) {
+    if (Array.isArray(patch.primaryDisplayFields)) {
+      cleanPatch.primaryDisplayFields = patch.primaryDisplayFields
+        .map((f) => f.trim())
+        .filter(Boolean)
+        .slice(0, 20);
+    } else {
+      cleanPatch.primaryDisplayFields = deleteField();
+    }
+  }
+  if ('displayFields' in patch && Array.isArray(patch.displayFields)) {
+    cleanPatch.displayFields = patch.displayFields
+      .map((f) => f.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+  }
   if (cleanPatch.deliverableItems) {
     cleanPatch.deliverableItems = sanitizeDeliverableItems(
       cleanPatch.deliverableItems as DeliverableItem[]
@@ -803,10 +824,21 @@ export async function batchImportParticipantsFirestore(params: {
   nameField?: string;
   searchFields: string[];
   displayFields: string[];
+  primaryDisplayFields?: string[];
   displayLabels: Record<string, string>;
   onProgress: (percent: number, processed: number, total: number) => void;
 }): Promise<number> {
-  const { eventId, rows, barcodeField, nameField, searchFields, displayFields, displayLabels, onProgress } = params;
+  const {
+    eventId,
+    rows,
+    barcodeField,
+    nameField,
+    searchFields,
+    displayFields,
+    primaryDisplayFields,
+    displayLabels,
+    onProgress,
+  } = params;
   const { db } = getFirebaseServices();
 
   const built: Participant[] = [];
@@ -854,9 +886,12 @@ export async function batchImportParticipantsFirestore(params: {
     }
 
     await updateDoc(doc(db, 'events', eventId), {
-      displayFields,
+      displayFields: displayFields.slice(0, 20),
+      ...(Array.isArray(primaryDisplayFields)
+        ? { primaryDisplayFields: primaryDisplayFields.slice(0, 20) }
+        : {}),
       displayLabels,
-      searchFields,
+      searchFields: searchFields.slice(0, 10),
       nameField: nameField?.trim() ? nameField.trim() : deleteField(),
       totalParticipants: total,
     });
@@ -1062,5 +1097,130 @@ export async function commitAdminUndo(params: {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `events/${eventId}/participants/${participant.barcode}`);
+  }
+}
+
+export async function commitOrganizerUndo(params: {
+  eventId: string;
+  participant: Participant;
+  organizer: Organizer;
+  item: DeliverableItem;
+  displayFields: string[];
+  nameField?: string;
+  isOnline: boolean;
+  deviceId?: string;
+}) {
+  const { eventId, participant, organizer, item, displayFields, nameField, isOnline } = params;
+  const clientDeliveredAt = new Date().toISOString();
+  const deviceId = params.deviceId ?? getOrCreateDeviceId();
+
+  const localCheck = organizerUndoDelivery({
+    eventId,
+    participant,
+    organizer,
+    item,
+    displayFields,
+    nameField,
+    nowIso: clientDeliveredAt,
+    viaOffline: !isOnline,
+    clientDeliveredAt,
+    deviceId,
+  });
+
+  if (!localCheck.ok) {
+    return localCheck;
+  }
+
+  const { db } = getFirebaseServices();
+  const participantRef = doc(db, 'events', eventId, 'participants', participant.barcode);
+  const organizerRef = doc(db, 'organizers', organizer.id);
+  const logRef = doc(collection(db, 'events', eventId, 'activity_logs'));
+
+  if (isOnline) {
+    try {
+      await runTransaction(db, async (tx) => {
+        const pSnap = await tx.get(participantRef);
+        const oSnap = await tx.get(organizerRef);
+        if (oSnap.exists() && oSnap.data().isActive === false) {
+          throw new Error('ORGANIZER_FROZEN');
+        }
+        if (!pSnap.exists()) {
+          throw new Error('NOT_FOUND');
+        }
+        const currentDeliveries = { ...(pSnap.data().deliveries ?? {}) };
+        if (currentDeliveries[item.id]?.status !== 'delivered') {
+          throw new Error('NOT_DELIVERED');
+        }
+        delete currentDeliveries[item.id];
+
+        tx.update(participantRef, {
+          deliveries: currentDeliveries,
+        });
+        if (oSnap.exists()) {
+          tx.update(organizerRef, {
+            deliveredCount: Math.max(0, (oSnap.data().deliveredCount ?? 1) - 1),
+          });
+        }
+        tx.set(logRef, {
+          participantName: localCheck.logEntry.participantName,
+          barcode: participant.barcode,
+          itemId: item.id,
+          itemName: item.name,
+          organizerId: organizer.id,
+          organizerName: organizer.name,
+          action: 'undone',
+          timestamp: serverTimestamp(),
+          viaOffline: false,
+          clientDeliveredAt,
+          deviceId,
+        });
+      });
+      return localCheck;
+    } catch (err) {
+      if (err instanceof Error && err.message === 'ORGANIZER_FROZEN') {
+        return { ok: false as const, reason: 'organizer_frozen' as const };
+      }
+      if (err instanceof Error && err.message === 'NOT_DELIVERED') {
+        return { ok: false as const, reason: 'not_delivered' as const };
+      }
+      // Fall through to offline writeBatch on transient connection failure
+    }
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(participantRef, new FieldPath('deliveries', item.id), deleteField());
+    if ((organizer.deliveredCount ?? 0) > 0) {
+      batch.update(organizerRef, {
+        deliveredCount: increment(-1),
+      });
+    }
+    batch.set(logRef, {
+      participantName: localCheck.logEntry.participantName,
+      barcode: participant.barcode,
+      itemId: item.id,
+      itemName: item.name,
+      organizerId: organizer.id,
+      organizerName: organizer.name,
+      action: 'undone',
+      timestamp: serverTimestamp(),
+      viaOffline: true,
+      clientDeliveredAt,
+      deviceId,
+    });
+    await batch.commit();
+    return {
+      ...localCheck,
+      logEntry: {
+        ...localCheck.logEntry,
+        viaOffline: true,
+      },
+    };
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.UPDATE,
+      `events/${eventId}/participants/${participant.barcode}`
+    );
   }
 }

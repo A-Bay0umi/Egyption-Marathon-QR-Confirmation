@@ -84,6 +84,7 @@ export interface MarathonEvent {
   sheetsColorRules?: SheetsColorRule[];
   deliverableItems: DeliverableItem[];
   displayFields: string[];
+  primaryDisplayFields?: string[];
   displayLabels?: Record<string, string>;
   nameField?: string;
   searchFields: string[];
@@ -163,6 +164,7 @@ export interface ColumnMapping {
   nameField?: string;
   searchFields: string[];
   displayFields: string[];
+  primaryDisplayFields?: string[];
   displayLabels: Record<string, string>;
 }
 

@@ -21,6 +21,7 @@ interface BarcodeCameraProps {
   onScan: (decodedText: string) => void;
   disabled?: boolean;
   compactIdle?: boolean;
+  heroMode?: boolean;
   autoStopOnScan?: boolean;
   onUserGesture?: () => void;
 }
@@ -59,7 +60,17 @@ function waitMs(ms: number): Promise<void> {
 }
 
 export const BarcodeCamera = forwardRef<BarcodeCameraHandle, BarcodeCameraProps>(
-  ({ onScan, disabled = false, compactIdle = false, autoStopOnScan = true, onUserGesture }, ref) => {
+  (
+    {
+      onScan,
+      disabled = false,
+      compactIdle = false,
+      heroMode = false,
+      autoStopOnScan = true,
+      onUserGesture,
+    },
+    ref
+  ) => {
   const reactId = useId();
   const safeId = reactId.replace(/[^a-zA-Z0-9_-]/g, '');
   const fileReaderElementId = `marathon-file-qr-${safeId}`;
@@ -705,6 +716,192 @@ export const BarcodeCamera = forwardRef<BarcodeCameraHandle, BarcodeCameraProps>
   }, [releaseStream]);
 
   const isExpanded = isScanning || isStarting;
+
+  if (heroMode) {
+    return (
+      <div className="space-y-3">
+        {/* Dedicated hidden element for Html5Qrcode file scanning & file input */}
+        <div id={fileReaderElementId} className="hidden" aria-hidden="true" />
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={(e) => void handleImageScan(e)}
+          className="sr-only"
+        />
+
+        {/* Idle State: Pure Hero Camera Button (zero clutter) */}
+        {!isExpanded && !cameraError && (
+          <button
+            type="button"
+            data-testid="hero-camera-btn"
+            disabled={disabled}
+            onClick={() => {
+              onUserGestureRef.current?.();
+              void openCameraStream();
+            }}
+            className="w-full min-h-[168px] sm:min-h-[192px] rounded-3xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.985] text-white shadow-sm flex flex-col items-center justify-center gap-3 px-6 py-8 transition-all disabled:opacity-60"
+          >
+            <Camera className="w-14 h-14 sm:w-16 sm:h-16 stroke-[1.75]" />
+            <span className="text-xl font-bold tracking-tight">مسح الباركود</span>
+          </button>
+        )}
+
+        {/* Native WebRTC Video Viewport — kept in DOM so videoRef stays attached */}
+        <div
+          dir="ltr"
+          className={
+            isExpanded
+              ? 'relative w-full h-[300px] sm:h-[340px] overflow-hidden rounded-3xl bg-slate-950 border border-slate-800 shadow-sm'
+              : 'hidden'
+          }
+        >
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            autoPlay
+            className={`w-full h-full object-cover ${
+              isScanning ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            } ${facingMode === 'user' ? '-scale-x-100' : ''}`}
+          />
+
+          {isScanning && (
+            <>
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+                <div className="relative w-full max-w-[260px] h-[160px] rounded-2xl border-2 border-emerald-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.4)]">
+                  <div className="absolute -top-0.5 -left-0.5 w-5 h-5 border-t-4 border-l-4 border-white rounded-tl-xl" />
+                  <div className="absolute -top-0.5 -right-0.5 w-5 h-5 border-t-4 border-r-4 border-white rounded-tr-xl" />
+                  <div className="absolute -bottom-0.5 -left-0.5 w-5 h-5 border-b-4 border-l-4 border-white rounded-bl-xl" />
+                  <div className="absolute -bottom-0.5 -right-0.5 w-5 h-5 border-b-4 border-r-4 border-white rounded-br-xl" />
+                </div>
+              </div>
+
+              {/* Clean floating controls inside active camera view */}
+              <div
+                dir="rtl"
+                className="absolute bottom-3 inset-x-3 flex items-center justify-between gap-2"
+              >
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleTorch()}
+                    aria-label="تشغيل أو إطفاء الفلاش"
+                    className={`inline-flex items-center justify-center rounded-xl px-3 py-2 text-xs font-bold min-h-[42px] backdrop-blur-md transition-colors ${
+                      torchOn
+                        ? 'bg-amber-400 text-black'
+                        : 'bg-black/65 text-white hover:bg-black/80'
+                    }`}
+                  >
+                    <Flashlight className="w-4 h-4 ml-1" />
+                    <span>{torchOn ? 'إطفاء' : 'فلاش'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchCamera()}
+                    aria-label="تبديل الكاميرا"
+                    className="inline-flex items-center justify-center rounded-xl bg-black/65 hover:bg-black/80 text-white px-3 py-2 text-xs font-bold min-h-[42px] backdrop-blur-md"
+                  >
+                    <SwitchCamera className="w-4 h-4 ml-1" />
+                    <span>تبديل</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onUserGestureRef.current?.();
+                      fileInputRef.current?.click();
+                    }}
+                    aria-label="اختيار صورة باركود"
+                    className="inline-flex items-center justify-center rounded-xl bg-black/65 hover:bg-black/80 text-white px-3 py-2 text-xs font-bold min-h-[42px] backdrop-blur-md"
+                  >
+                    <ImageUp className="w-4 h-4 ml-1" />
+                    <span>صورة</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void stopCamera()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white px-3.5 py-2 text-xs font-bold min-h-[42px]"
+                >
+                  <CameraOff className="w-4 h-4" />
+                  <span>إغلاق</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {isStarting && (
+            <div
+              dir="rtl"
+              className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center"
+            >
+              <span className="text-sm font-semibold text-white">جاري فتح الكاميرا...</span>
+              <button
+                type="button"
+                onClick={() => void stopCamera()}
+                className="rounded-xl bg-white/15 hover:bg-white/25 text-white px-4 py-2 text-xs font-bold min-h-[40px]"
+              >
+                إلغاء
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Clean fallback shown only when camera cannot open */}
+        {cameraError && !isExpanded && (
+          <div className="rounded-3xl border border-amber-200 dark:border-amber-900/70 bg-white dark:bg-neutral-950 p-4 space-y-3">
+            <p role="alert" className="text-xs font-medium text-amber-800 dark:text-amber-300 leading-relaxed">
+              {cameraError}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onUserGestureRef.current?.();
+                  void openCameraStream();
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 text-xs font-bold min-h-[44px]"
+              >
+                <Camera className="w-4 h-4" />
+                <span>تشغيل الكاميرا</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUserGestureRef.current?.();
+                  fileInputRef.current?.click();
+                }}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 px-4 py-2.5 text-xs font-bold text-slate-800 dark:text-white min-h-[44px]"
+              >
+                <ImageUp className="w-4 h-4 text-emerald-600" />
+                <span>رفع صورة</span>
+              </button>
+            </div>
+            <form onSubmit={handleManualSubmit} className="flex items-center gap-2 min-w-0">
+              <input
+                type="text"
+                dir="ltr"
+                value={manualCode}
+                onChange={(e) => setManualCode(e.target.value)}
+                placeholder="أدخل الباركود..."
+                className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-black px-3 py-2 text-sm font-ascii-mono text-slate-900 dark:text-white min-h-[44px]"
+              />
+              <button
+                type="submit"
+                disabled={!manualCode.trim()}
+                className="rounded-xl bg-slate-900 dark:bg-white text-white dark:text-black px-4 py-2 text-xs font-bold min-h-[44px] disabled:opacity-40"
+              >
+                فتح
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-3 sm:p-4 space-y-3">

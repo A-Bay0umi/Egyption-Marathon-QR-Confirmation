@@ -9,19 +9,20 @@ import {
   ArrowRight,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ClipboardList,
   Clock,
   Link2,
   Lock,
   Moon,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sun,
-  UserCheck,
   Wifi,
   WifiOff,
   X,
@@ -43,6 +44,7 @@ import {
 import { testFirestoreConnection } from '@/lib/firebase';
 import {
   commitAtomicDelivery,
+  commitOrganizerUndo,
   subscribeActiveEvent,
   subscribeEventOrganizers,
   subscribeEventParticipants,
@@ -60,11 +62,22 @@ import {
   isPrerequisiteMet,
   matchesSearchQuery,
   normalizeBarcode,
+  partitionParticipantDisplayFields,
 } from '@/lib/marathon-logic';
 import { postAppsScriptWebhookChunks } from '@/lib/sheets-sync';
 import type { DeliverableItem, MarathonEvent, Organizer, Participant } from '@/lib/types';
 
 const THEME_STORAGE_KEY = 'marathon_high_contrast_dark';
+const UNDO_WINDOW_MS = 10_000;
+
+interface JustDeliveredState {
+  barcode: string;
+  itemId: string;
+  itemName: string;
+  expiresAt: number;
+  deliveredAtIso: string;
+  viaOffline: boolean;
+}
 
 export const OrganizerScannerApp: React.FC = () => {
   const router = useRouter();
@@ -113,6 +126,11 @@ export const OrganizerScannerApp: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBarcode, setSelectedBarcode] = useState<string | null>(null);
   const [deliveringId, setDeliveringId] = useState<string | null>(null);
+  const [undoingId, setUndoingId] = useState<string | null>(null);
+  const [justDelivered, setJustDelivered] = useState<JustDeliveredState | null>(null);
+  const [undoNowMs, setUndoNowMs] = useState(() => Date.now());
+  const [extraInfoOpen, setExtraInfoOpen] = useState(false);
+  const scanLockRef = useRef(false);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -150,6 +168,15 @@ export const OrganizerScannerApp: React.FC = () => {
     }, 15000);
     return () => clearInterval(timer);
   }, []);
+
+  // Tick every 250ms while the 10-second cancel-delivery window is open
+  useEffect(() => {
+    if (!justDelivered) return;
+    const interval = setInterval(() => {
+      setUndoNowMs(Date.now());
+    }, 250);
+    return () => clearInterval(interval);
+  }, [justDelivered]);
 
   // Always track which marathon event is currently marked active ("شغال الآن")
   useEffect(() => {
@@ -450,10 +477,99 @@ export const OrganizerScannerApp: React.FC = () => {
     document.documentElement.classList.toggle('dark', next);
   };
 
+  const syncParticipantSheetsInBackground = useCallback(
+    (updatedParticipant: Participant) => {
+      if (!isOnline || !eventData?.sheetsWebhookUrl || eventData.sheetsAutoSync === false || !organizer) {
+        return;
+      }
+      const exists = participants.some((p) => p.barcode === updatedParticipant.barcode);
+      const fullParticipants = exists
+        ? participants.map((p) =>
+            p.barcode === updatedParticipant.barcode ? updatedParticipant : p
+          )
+        : [...participants, updatedParticipant];
+
+      void postAppsScriptWebhookChunks({
+        webhookUrl: eventData.sheetsWebhookUrl,
+        event: eventData,
+        organizers: allOrganizers.length > 0 ? allOrganizers : [organizer],
+        participants: fullParticipants,
+        mode: 'full',
+      }).catch(() => {});
+    },
+    [allOrganizers, eventData, isOnline, organizer, participants]
+  );
+
+  const performDelivery = useCallback(
+    async (participant: Participant, item: DeliverableItem) => {
+      if (!eventData || !organizer) return;
+      setDeliveringId(item.id);
+      try {
+        const result = await commitAtomicDelivery({
+          eventId: eventData.id,
+          participant,
+          organizer,
+          item,
+          displayFields: eventData.displayFields,
+          nameField: eventData.nameField,
+          allItems: eventData.deliverableItems,
+          isOnline,
+        });
+
+        if (result.ok) {
+          playSuccessSound();
+          const deliveredOffline = !isOnline || Boolean(result.logEntry.viaOffline);
+          const now = Date.now();
+          setJustDelivered({
+            barcode: participant.barcode,
+            itemId: item.id,
+            itemName: item.name,
+            expiresAt: now + UNDO_WINDOW_MS,
+            deliveredAtIso: result.deliveryRecord.deliveredAt,
+            viaOffline: deliveredOffline,
+          });
+          setUndoNowMs(now);
+
+          if (deliveredOffline) {
+            setWaitPendingSync(true);
+            void waitForFirestorePendingWrites()
+              .then(() => setWaitPendingSync(false))
+              .catch(() => setWaitPendingSync(false));
+          } else {
+            syncParticipantSheetsInBackground(result.updatedParticipant);
+          }
+        } else if (result.reason === 'prerequisite_not_met') {
+          playDuplicateAlertSound();
+          setFeedbackBanner({
+            type: 'warning',
+            text: `لا يمكن تسليم "${item.name}" قبل "${result.missingItemName ?? 'الخطوة السابقة'}"`,
+          });
+        } else if (result.reason === 'already_delivered') {
+          playDuplicateAlertSound();
+        } else if (result.reason === 'organizer_frozen') {
+          playNotFoundSound();
+        }
+      } finally {
+        setDeliveringId(null);
+      }
+    },
+    [
+      eventData,
+      isOnline,
+      organizer,
+      playDuplicateAlertSound,
+      playNotFoundSound,
+      playSuccessSound,
+      syncParticipantSheetsInBackground,
+    ]
+  );
+
   const handleSelectParticipant = useCallback(
     (participant: Participant) => {
       void cameraRef.current?.stopCamera();
       setSelectedBarcode(participant.barcode);
+      setJustDelivered(null);
+      setExtraInfoOpen(false);
       setSearchQuery('');
       setFeedbackBanner(null);
 
@@ -466,114 +582,130 @@ export const OrganizerScannerApp: React.FC = () => {
       if (hasBlockOrDuplicate) {
         playDuplicateAlertSound();
       } else {
-        playSuccessSound();
+        vibrateLight();
       }
     },
-    [activeRoleItems, eventData?.deliverableItems, playDuplicateAlertSound, playSuccessSound]
+    [activeRoleItems, eventData?.deliverableItems, playDuplicateAlertSound, vibrateLight]
   );
 
   const handleBarcodeScanned = useCallback(
-    (rawCode: string) => {
-      vibrateLight();
-      const normalized = normalizeBarcode(rawCode);
-      const match =
-        participants.find((p) => p.barcode.toUpperCase() === normalized.toUpperCase()) ??
-        participants.find((p) => matchesSearchQuery(p, rawCode));
+    async (rawCode: string) => {
+      if (scanLockRef.current) return;
+      scanLockRef.current = true;
+      try {
+        vibrateLight();
+        const normalized = normalizeBarcode(rawCode);
+        const match =
+          participants.find((p) => p.barcode.toUpperCase() === normalized.toUpperCase()) ??
+          participants.find((p) => matchesSearchQuery(p, rawCode));
 
-      if (!match) {
-        playNotFoundSound();
-        setSelectedBarcode(null);
-        setFeedbackBanner({
-          type: 'error',
-          text: `لم يتم العثور على متسابق بالباركود: ${rawCode}`,
-        });
-        return;
+        if (!match) {
+          playNotFoundSound();
+          setSelectedBarcode(null);
+          setJustDelivered(null);
+          setExtraInfoOpen(false);
+          setFeedbackBanner({
+            type: 'error',
+            text: `لم يتم العثور على متسابق بالباركود: ${rawCode}`,
+          });
+          return;
+        }
+
+        setSelectedBarcode(match.barcode);
+        setJustDelivered(null);
+        setExtraInfoOpen(false);
+        setSearchQuery('');
+        setFeedbackBanner(null);
+
+        // Auto-deliver immediately if active role item is eligible
+        const allItems = eventData?.deliverableItems ?? [];
+        const targetItem = activeRoleItems[0];
+        if (!targetItem) return;
+
+        const alreadyDelivered = match.deliveries?.[targetItem.id]?.status === 'delivered';
+        const prereqMet = isPrerequisiteMet(match, targetItem, allItems);
+
+        if (alreadyDelivered || !prereqMet) {
+          playDuplicateAlertSound();
+          return;
+        }
+
+        await performDelivery(match, targetItem);
+      } finally {
+        setTimeout(() => {
+          scanLockRef.current = false;
+        }, 450);
       }
-
-      handleSelectParticipant(match);
     },
-    [handleSelectParticipant, participants, playNotFoundSound, vibrateLight]
+    [
+      activeRoleItems,
+      eventData?.deliverableItems,
+      participants,
+      performDelivery,
+      playDuplicateAlertSound,
+      playNotFoundSound,
+      vibrateLight,
+    ]
   );
 
-  const handleReopenCamera = useCallback(() => {
-    unlockAudio();
-    vibrateLight();
-    setSelectedBarcode(null);
-    setFeedbackBanner(null);
-    void cameraRef.current?.startCamera();
-  }, [unlockAudio, vibrateLight]);
-
-  const handleBackToSearch = useCallback(() => {
-    setSelectedBarcode(null);
-    setFeedbackBanner(null);
-  }, []);
-
-  const handleConfirmDelivery = async (item: DeliverableItem) => {
+  const handleUndoDelivery = async (item: DeliverableItem) => {
     if (!eventData || !organizer || !selectedParticipant) return;
     unlockAudio();
-    setDeliveringId(item.id);
+    vibrateLight();
+    setUndoingId(item.id);
     try {
-      const result = await commitAtomicDelivery({
+      const result = await commitOrganizerUndo({
         eventId: eventData.id,
         participant: selectedParticipant,
         organizer,
         item,
         displayFields: eventData.displayFields,
         nameField: eventData.nameField,
-        allItems: eventData.deliverableItems,
         isOnline,
       });
 
       if (result.ok) {
-        playSuccessSound();
-        const deliveredOffline = !isOnline || Boolean(result.logEntry.viaOffline);
-        if (deliveredOffline) {
+        setJustDelivered(null);
+        if (!isOnline || result.logEntry.viaOffline) {
           setWaitPendingSync(true);
           void waitForFirestorePendingWrites()
             .then(() => setWaitPendingSync(false))
             .catch(() => setWaitPendingSync(false));
-        } else if (eventData.sheetsWebhookUrl && eventData.sheetsAutoSync !== false) {
-          const exists = participants.some(
-            (p) => p.barcode === result.updatedParticipant.barcode
-          );
-          const fullParticipants = exists
-            ? participants.map((p) =>
-                p.barcode === result.updatedParticipant.barcode ? result.updatedParticipant : p
-              )
-            : [...participants, result.updatedParticipant];
-
-          void postAppsScriptWebhookChunks({
-            webhookUrl: eventData.sheetsWebhookUrl,
-            event: eventData,
-            organizers: allOrganizers.length > 0 ? allOrganizers : [organizer],
-            participants: fullParticipants,
-            mode: 'full',
-          }).catch(() => {});
+        } else {
+          syncParticipantSheetsInBackground(result.updatedParticipant);
         }
         setFeedbackBanner({
-          type: 'success',
-          text: deliveredOffline
-            ? `تم تسليم "${item.name}" محلياً (أوفلاين) — التأكيد النهائي يتم بعد عودة الاتصال`
-            : `تم تسليم "${item.name}" بنجاح`,
-        });
-      } else if (result.reason === 'prerequisite_not_met') {
-        playDuplicateAlertSound();
-        setFeedbackBanner({
           type: 'warning',
-          text: `⛔ لا يمكن تسليم "${item.name}" قبل إتمام "${result.missingItemName ?? 'الخطوة السابقة'}" أولاً!`,
+          text: `تم إلغاء تسليم "${item.name}"`,
         });
-      } else if (result.reason === 'already_delivered') {
-        playDuplicateAlertSound();
-        setFeedbackBanner({
-          type: 'warning',
-          text: `تنبيه: تم تسليم "${item.name}" مسبقاً!`,
-        });
-      } else if (result.reason === 'organizer_frozen') {
-        playNotFoundSound();
       }
     } finally {
-      setDeliveringId(null);
+      setUndoingId(null);
     }
+  };
+
+  const handleReopenCamera = useCallback(() => {
+    unlockAudio();
+    vibrateLight();
+    setSelectedBarcode(null);
+    setJustDelivered(null);
+    setExtraInfoOpen(false);
+    setFeedbackBanner(null);
+    void cameraRef.current?.startCamera();
+  }, [unlockAudio, vibrateLight]);
+
+  const handleBackToSearch = useCallback(() => {
+    setSelectedBarcode(null);
+    setJustDelivered(null);
+    setExtraInfoOpen(false);
+    setFeedbackBanner(null);
+  }, []);
+
+  const handleConfirmDelivery = async (item: DeliverableItem) => {
+    if (!selectedParticipant) return;
+    unlockAudio();
+    setFeedbackBanner(null);
+    await performDelivery(selectedParticipant, item);
   };
 
   const handleSelectRole = useCallback(
@@ -582,6 +714,8 @@ export const OrganizerScannerApp: React.FC = () => {
       vibrateLight();
       setSelectedRoleId(roleId);
       setSelectedBarcode(null);
+      setJustDelivered(null);
+      setExtraInfoOpen(false);
       setFeedbackBanner(null);
       setSearchQuery('');
     },
@@ -592,6 +726,8 @@ export const OrganizerScannerApp: React.FC = () => {
     void cameraRef.current?.stopCamera();
     setSelectedRoleId(null);
     setSelectedBarcode(null);
+    setJustDelivered(null);
+    setExtraInfoOpen(false);
     setFeedbackBanner(null);
     setSearchQuery('');
   }, []);
@@ -606,6 +742,8 @@ export const OrganizerScannerApp: React.FC = () => {
     setParticipants([]);
     setSelectedRoleId(null);
     setSelectedBarcode(null);
+    setJustDelivered(null);
+    setExtraInfoOpen(false);
     setFeedbackBanner(null);
     if (window.location.search) {
       window.history.replaceState({}, '', '/');
@@ -907,14 +1045,27 @@ export const OrganizerScannerApp: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white pb-16">
-      {/* Compact Sticky Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-neutral-800 bg-white/95 dark:bg-black/95 backdrop-blur-md">
-        <div className="max-w-4xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <BrandLogo size={36} showText={false} />
+    <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white flex flex-col">
+      {/* Minimal Single-Row Header (<= 56px) */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-neutral-800 bg-white/95 dark:bg-black/95 backdrop-blur-md">
+        <div className="max-w-lg mx-auto px-3 h-14 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            {assignedDeliverables.length > 1 && activeRoleItems[0] && !needsRolePicker ? (
+              <button
+                type="button"
+                data-testid="switch-role-back-btn"
+                onClick={handleReturnToRolePicker}
+                aria-label="رجوع للمهام"
+                className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-neutral-900 hover:bg-slate-200 dark:hover:bg-neutral-800 text-slate-800 dark:text-white flex items-center justify-center shrink-0"
+              >
+                <ArrowRight className="w-5 h-5" />
+              </button>
+            ) : (
+              <BrandLogo size={32} showText={false} />
+            )}
+
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white truncate">
+              <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900 dark:text-white truncate">
                 <button
                   type="button"
                   onClick={handleSecretAdminTap}
@@ -925,56 +1076,50 @@ export const OrganizerScannerApp: React.FC = () => {
                   onMouseLeave={handleSecretLongPressEnd}
                   className="truncate text-right select-none cursor-default"
                 >
-                  {organizer.name}
+                  {activeRoleItems[0]?.name ?? organizer.name}
                 </button>
-                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span aria-hidden="true" className="text-slate-300 dark:text-neutral-700">·</span>
                 <span
                   data-testid="organizer-chained-counter"
-                  className="text-emerald-700 dark:text-emerald-400 font-mono-num whitespace-nowrap"
+                  className="text-xs font-bold text-emerald-700 dark:text-emerald-400 font-mono-num whitespace-nowrap"
                 >
-                  إنجازك: {headerProgress.count} / {headerProgress.target}
+                  {headerProgress.count} / {headerProgress.target}
                 </span>
               </div>
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-neutral-400 truncate mt-0.5">
-                <span className="truncate">
-                  {headerProgress.prereqName
-                    ? `${eventData.name} · محسوب على "${headerProgress.prereqName}"`
-                    : eventData.name}
-                </span>
-                <span aria-hidden="true">·</span>
-                {isOnline ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap">
-                    <Wifi className="w-3.5 h-3.5" />
-                    <span>متصل</span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold whitespace-nowrap">
-                    <WifiOff className="w-3.5 h-3.5" />
-                    <span>أوفلاين</span>
-                  </span>
-                )}
-                {(participantPendingWrites || waitPendingSync) && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      data-testid="pending-sync-indicator"
-                      className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold whitespace-nowrap"
-                    >
+              {(participantPendingWrites || waitPendingSync || !isOnline) && (
+                <div className="flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400 font-semibold truncate">
+                  {!isOnline ? (
+                    <>
+                      <WifiOff className="w-3 h-3 shrink-0" />
+                      <span>أوفلاين</span>
+                    </>
+                  ) : (
+                    <>
                       <Clock className="w-3 h-3 shrink-0" />
-                      <span>عمليات في انتظار المزامنة</span>
-                    </span>
-                  </>
-                )}
-              </div>
+                      <span>جاري المزامنة</span>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              title={isOnline ? 'متصل' : 'أوفلاين'}
+              className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                isOnline
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {isOnline ? <Wifi className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
+            </span>
             <PWAInstallButton compact />
             {adminLoggedIn && (
               <Link
                 href="/admin"
-                className="inline-flex items-center justify-center gap-1 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-black px-3 py-2 text-xs font-bold min-h-[42px] whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-black px-2.5 py-1.5 text-xs font-bold min-h-[38px] whitespace-nowrap"
               >
                 <Shield className="w-3.5 h-3.5" />
                 <span>الإدارة</span>
@@ -983,44 +1128,43 @@ export const OrganizerScannerApp: React.FC = () => {
             <button
               type="button"
               onClick={toggleDarkMode}
-              aria-label="الوضع الليلي / تباين الشمس"
-              className="inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-neutral-700 bg-slate-100 dark:bg-neutral-900 px-2.5 py-2 text-xs font-bold text-slate-800 dark:text-white min-h-[42px] min-w-[42px]"
+              aria-label="الوضع الليلي"
+              className="inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-slate-800 dark:text-white min-h-[38px] min-w-[38px]"
             >
               {darkMode ? (
-                <Sun className="w-5 h-5 text-amber-400" />
+                <Sun className="w-4 h-4 text-amber-400" />
               ) : (
-                <Moon className="w-5 h-5 text-slate-700" />
+                <Moon className="w-4 h-4 text-slate-700" />
               )}
             </button>
           </div>
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto px-3 sm:px-4 pt-4 space-y-4">
+      <main className="max-w-lg w-full mx-auto px-3 sm:px-4 pt-5 pb-10 flex-1 flex flex-col">
         {needsRolePicker ? (
           <section
             data-testid="role-picker-screen"
             aria-label="اختيار المهمة"
-            className="space-y-4 pt-2"
+            className="space-y-4 my-auto py-4"
           >
-            <div className="rounded-3xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-5 sm:p-6 shadow-sm space-y-2 text-center">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 flex items-center justify-center mx-auto">
-                <ClipboardList className="w-6 h-6" />
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-2">
+                <ClipboardList className="w-5 h-5 text-emerald-600" />
+                <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+                  اختر المهمة
+                </h1>
               </div>
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
-                اختر المهمة التي ستعمل عليها
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-neutral-400 max-w-md mx-auto leading-relaxed">
-                لديك {assignedDeliverables.length} مهام مخصصة في {eventData.name}. اضغط على أي مهمة لبدء المسح والتسليم، ويمكنك الرجوع لتغييرها في أي وقت.
-              </p>
+              <span className="text-xs font-semibold text-slate-500 dark:text-neutral-400 truncate max-w-[160px]">
+                {organizer.name}
+              </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {assignedDeliverables.map((role, idx) => {
+            <div className="space-y-2.5">
+              {assignedDeliverables.map((role) => {
                 const stat = roleStatsMap.get(role.id);
                 const total = stat?.eligible ?? 0;
                 const done = stat?.totalDelivered ?? 0;
-                const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
 
                 return (
                   <button
@@ -1028,338 +1172,317 @@ export const OrganizerScannerApp: React.FC = () => {
                     type="button"
                     data-testid={`pick-role-${role.id}`}
                     onClick={() => handleSelectRole(role.id)}
-                    className="group rounded-3xl border-2 border-slate-200 dark:border-neutral-800 hover:border-emerald-500 dark:hover:border-emerald-500 bg-white dark:bg-neutral-950 p-5 text-right shadow-sm transition-all active:scale-[0.99] space-y-3"
+                    className="w-full rounded-2xl border border-slate-200 dark:border-neutral-800 hover:border-emerald-500 dark:hover:border-emerald-500 bg-white dark:bg-neutral-950 p-4 text-right transition-all active:scale-[0.99] flex items-center justify-between gap-3 min-h-[72px]"
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <span className="inline-block text-[11px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 rounded-lg">
-                          مهمة #{idx + 1}
-                        </span>
-                        <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white truncate">
-                          {role.name}
-                        </h2>
-                        {stat?.prerequisiteName && (
-                          <div className="text-xs text-amber-700 dark:text-amber-400 font-semibold">
-                            تُسلَّم بعد: {stat.prerequisiteName}
-                          </div>
-                        )}
-                      </div>
-                      <span className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 group-hover:bg-emerald-700 transition-colors">
-                        <ChevronLeft className="w-5 h-5" />
-                      </span>
-                    </div>
-
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between text-xs font-bold font-mono-num text-slate-600 dark:text-neutral-300">
-                        <span>
-                          الإنجاز: {done} / {total}
-                        </span>
-                        <span className="text-emerald-700 dark:text-emerald-400">{pct}%</span>
-                      </div>
-                      <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-neutral-900 overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-emerald-600 transition-all"
-                          style={{ width: `${pct}%` }}
-                        />
+                    <div className="min-w-0">
+                      <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+                        {role.name}
+                      </h2>
+                      <div className="text-xs font-semibold text-slate-500 dark:text-neutral-400 font-mono-num mt-0.5">
+                        {done} / {total}
+                        {stat?.prerequisiteName ? ` · بعد ${stat.prerequisiteName}` : ''}
                       </div>
                     </div>
+                    <span className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <ChevronLeft className="w-5 h-5" />
+                    </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-neutral-500 px-1 pt-2">
-              <span>{organizer.boothName || eventData.name} · محفوظ محلياً على الهاتف</span>
+            <div className="text-center pt-4">
               <button
                 type="button"
                 onClick={handleClearSession}
-                className="underline underline-offset-4 hover:text-slate-800 dark:hover:text-neutral-200 py-1"
+                className="text-xs text-slate-400 dark:text-neutral-500 underline underline-offset-4 py-2"
               >
-                مسح الجلسة
+                تسجيل خروج / تغيير الرابط
               </button>
             </div>
           </section>
         ) : (
-          <>
-            {/* Top Back Bar to change active task when organizer has multiple tasks */}
-            {assignedDeliverables.length > 1 && activeRoleItems[0] && (
-              <div
-                data-testid="active-role-top-bar"
-                className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-2.5 shadow-sm"
-              >
-                <button
-                  type="button"
-                  data-testid="switch-role-back-btn"
-                  onClick={handleReturnToRolePicker}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-100 dark:bg-neutral-900 hover:bg-slate-200 dark:hover:bg-neutral-800 px-3.5 py-2 text-xs sm:text-sm font-bold text-slate-800 dark:text-white min-h-[42px] whitespace-nowrap transition-colors"
-                >
-                  <ArrowRight className="w-4 h-4 shrink-0" />
-                  <span>رجوع للمهام</span>
-                </button>
-                <div className="min-w-0 text-left px-1">
-                  <div className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400">
-                    المهمة الحالية
-                  </div>
-                  <div className="text-xs sm:text-sm font-bold text-emerald-700 dark:text-emerald-400 truncate">
-                    {activeRoleItems[0].name}
-                  </div>
-                </div>
-              </div>
-            )}
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start min-w-0">
-          {/* Scanner & Search Column — hidden automatically after barcode scan so participant view takes the full screen */}
-          <div className={selectedParticipant ? 'hidden' : 'lg:col-span-5 space-y-3 min-w-0'}>
-            <BarcodeCamera
-              ref={cameraRef}
-              onScan={handleBarcodeScanned}
-              autoStopOnScan
-              onUserGesture={unlockAudio}
-            />
-
-            <div className="rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-3 sm:p-4 min-w-0 overflow-hidden">
-              <label
-                htmlFor="fallback-search-input"
-                className="block text-sm font-bold text-slate-900 dark:text-white mb-2"
-              >
-                البحث الذكي الفوري
-              </label>
-              <div className="relative">
-                <Search className="w-5 h-5 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="fallback-search-input"
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="ابحث بالاسم، الباركود، رقم الصدر، أو آخر 4 أرقام..."
-                  className="w-full rounded-xl border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-black pr-11 pl-10 py-3 text-sm sm:text-base text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 min-h-[50px]"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    aria-label="مسح البحث"
-                    onClick={() => setSearchQuery('')}
-                    className="absolute left-2 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-slate-700 dark:hover:text-white"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-
-              {searchQuery.trim().length > 0 && (
-                <div className="mt-3 divide-y divide-slate-100 dark:divide-neutral-800 rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-black overflow-hidden">
-                  {searchResults.length === 0 ? (
-                    <div className="p-4 text-center text-sm text-slate-500 dark:text-neutral-400">
-                      لا توجد نتائج مطابقة لـ &quot;{searchQuery}&quot;
-                    </div>
-                  ) : (
-                    searchResults.map((p) => {
-                      const displayName = extractParticipantDisplayName(
-                        p,
-                        eventData.displayFields,
-                        eventData.nameField
-                      );
-                      const sizeVal =
-                        p.dynamicData['مقاس التيشيرت'] || p.dynamicData['Size'] || '';
-                      const bibVal = p.dynamicData['رقم الصدر'] || p.dynamicData['Bib'] || '';
-                      return (
-                        <button
-                          key={p.barcode}
-                          type="button"
-                          onClick={() => {
-                            unlockAudio();
-                            handleSelectParticipant(p);
-                          }}
-                          className="w-full text-right px-4 py-3 hover:bg-emerald-50 dark:hover:bg-neutral-900 transition-colors flex items-center justify-between gap-3 min-h-[56px]"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="text-sm font-bold text-slate-900 dark:text-white overflow-x-auto whitespace-nowrap">
-                              {displayName}
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-neutral-400 font-mono-num mt-0.5 overflow-x-auto whitespace-nowrap">
-                              <span dir="ltr" className="font-ascii-mono">
-                                {p.barcode}
-                              </span>
-                              {bibVal ? ` · رقم الصدر ${bibVal}` : ''}
-                            </div>
-                          </div>
-                          {sizeVal && (
-                            <span className="text-base font-bold font-ascii-mono text-emerald-700 dark:text-emerald-400 shrink-0">
-                              {sizeVal}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Participant Card & Action Column — expands full-width when a participant is scanned/selected */}
-          <div className={selectedParticipant ? 'lg:col-span-12 space-y-4 min-w-0' : 'lg:col-span-7 space-y-4 min-w-0'}>
-            {selectedParticipant && (
-              <div
-                data-testid="post-scan-top-bar"
-                className="flex items-center gap-2 rounded-2xl border border-emerald-200 dark:border-emerald-900/70 bg-white dark:bg-neutral-950 p-2.5 shadow-sm"
-              >
-                <button
-                  type="button"
-                  data-testid="reopen-camera-btn"
-                  onClick={handleReopenCamera}
-                  className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-sm sm:text-base py-3 px-4 min-h-[50px] shadow-sm transition-all"
-                >
-                  <Camera className="w-5 h-5 shrink-0" />
-                  <span>فتح الكاميرا</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="back-to-search-btn"
-                  onClick={handleBackToSearch}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-100 dark:bg-neutral-900 hover:bg-slate-200 dark:hover:bg-neutral-800 text-slate-800 dark:text-neutral-100 font-bold text-xs sm:text-sm py-3 px-3.5 min-h-[50px] whitespace-nowrap"
-                >
-                  <Search className="w-4 h-4 shrink-0" />
-                  <span>بحث يدوي</span>
-                </button>
-              </div>
-            )}
-
+          <div className="space-y-4 flex-1 flex flex-col">
+            {/* Compact Status Notice (only when relevant) */}
             {feedbackBanner && (
               <div
                 role="status"
-                className={`rounded-2xl p-3.5 text-sm font-bold flex flex-wrap items-center justify-between gap-2.5 border ${
+                className={`rounded-2xl px-4 py-3 text-sm font-bold flex items-center justify-between gap-2.5 border ${
                   feedbackBanner.type === 'success'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 border-emerald-300 dark:border-emerald-700'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
                     : feedbackBanner.type === 'warning'
-                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700'
-                    : 'bg-red-50 dark:bg-red-950/60 text-red-900 dark:text-red-200 border-red-300 dark:border-red-700'
+                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+                    : 'bg-red-50 dark:bg-red-950/60 text-red-900 dark:text-red-200 border-red-200 dark:border-red-800'
                 }`}
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
                   {feedbackBanner.type === 'success' ? (
                     <CheckCircle2 className="w-5 h-5 shrink-0" />
                   ) : (
                     <AlertTriangle className="w-5 h-5 shrink-0" />
                   )}
-                  <span>{feedbackBanner.text}</span>
+                  <span className="truncate">{feedbackBanner.text}</span>
                 </div>
-                {!selectedParticipant && feedbackBanner.type === 'error' && (
-                  <button
-                    type="button"
-                    onClick={handleReopenCamera}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold px-3 py-2 min-h-[38px] shrink-0"
-                  >
-                    <Camera className="w-4 h-4" />
-                    <span>فتح الكاميرا</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  aria-label="إغلاق التنبيه"
+                  onClick={() => setFeedbackBanner(null)}
+                  className="p-1.5 rounded-lg opacity-70 hover:opacity-100 shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             )}
 
-            <AnimatePresence mode="wait">
-              {selectedParticipant ? (() => {
-                const participantDisplayName = extractParticipantDisplayName(
-                  selectedParticipant,
-                  eventData.displayFields,
-                  eventData.nameField
-                );
-                const visibleFields = (
-                  eventData.displayFields.length > 0
-                    ? eventData.displayFields
-                    : Object.keys(selectedParticipant.dynamicData)
-                ).filter((field) => {
-                  const val = selectedParticipant.dynamicData[field];
-                  return Boolean(val) && field !== eventData.nameField && val !== participantDisplayName;
-                });
+            {/* Idle Workspace: Clean 2-Element Focus (Large Camera Button + Search Input) — CSS hidden when card is open so cameraRef & videoRef remain mounted for instant Safari-safe restart */}
+            <div
+              className={
+                selectedParticipant
+                  ? 'hidden'
+                  : 'space-y-4 flex-1 flex flex-col justify-between'
+              }
+            >
+              <div className="space-y-4">
+                <BarcodeCamera
+                  ref={cameraRef}
+                  heroMode
+                  onScan={(code) => void handleBarcodeScanned(code)}
+                  autoStopOnScan
+                  onUserGesture={unlockAudio}
+                />
 
-                return (
-                  <motion.div
-                    key={selectedParticipant.barcode}
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ duration: 0.16 }}
-                    data-testid="participant-full-card"
-                    className="min-w-0 overflow-hidden rounded-3xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-4 sm:p-5 shadow-sm space-y-4"
-                  >
-                    <div className="space-y-3.5 min-w-0">
-                    <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-neutral-800 min-w-0">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-slate-500 dark:text-neutral-400 overflow-x-auto whitespace-nowrap">
-                          باركود:{' '}
-                          <span dir="ltr" className="font-ascii-mono">
-                            {selectedParticipant.barcode}
-                          </span>
-                        </div>
-                        <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-white mt-0.5 leading-tight overflow-x-auto whitespace-nowrap">
-                          {participantDisplayName}
-                        </h2>
+                {/* Search Input */}
+                <div className="relative">
+                  <Search className="w-5 h-5 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="fallback-search-input"
+                    data-testid="organizer-search-input"
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="بحث بالاسم، الباركود، أو رقم الصدر..."
+                    className="w-full rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 pr-12 pl-11 py-3.5 text-base text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 min-h-[54px] shadow-sm"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label="مسح البحث"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 p-2 text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Clean Search Results Dropdown */}
+                {searchQuery.trim().length > 0 && (
+                  <div className="divide-y divide-slate-100 dark:divide-neutral-800 rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 overflow-hidden shadow-sm">
+                    {searchResults.length === 0 ? (
+                      <div className="p-4 text-center text-sm text-slate-500 dark:text-neutral-400">
+                        لا توجد نتائج مطابقة
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleBackToSearch}
-                        aria-label="إغلاق بطاقة المتسابق"
-                        className="p-2 rounded-xl bg-slate-100 dark:bg-neutral-900 text-slate-600 dark:text-neutral-300 hover:bg-slate-200 dark:hover:bg-neutral-800 min-h-[44px] min-w-[44px] flex items-center justify-center shrink-0"
-                      >
-                        <X className="w-5 h-5" />
-                      </button>
-                    </div>
+                    ) : (
+                      searchResults.map((p) => {
+                        const displayName = extractParticipantDisplayName(
+                          p,
+                          eventData.displayFields,
+                          eventData.nameField
+                        );
+                        const sizeVal =
+                          p.dynamicData['مقاس التيشيرت'] ||
+                          p.dynamicData['T-Shirt Size'] ||
+                          p.dynamicData['Size'] ||
+                          '';
+                        const bibVal =
+                          p.dynamicData['رقم الصدر'] ||
+                          p.dynamicData['Bib Num'] ||
+                          p.dynamicData['Bib'] ||
+                          '';
+                        return (
+                          <button
+                            key={p.barcode}
+                            type="button"
+                            onClick={() => {
+                              unlockAudio();
+                              handleSelectParticipant(p);
+                            }}
+                            className="w-full text-right px-4 py-3.5 hover:bg-emerald-50 dark:hover:bg-neutral-900 transition-colors flex items-center justify-between gap-3 min-h-[56px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-bold text-slate-900 dark:text-white overflow-x-auto whitespace-nowrap">
+                                {displayName}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-neutral-400 font-mono-num mt-0.5 overflow-x-auto whitespace-nowrap">
+                                <span dir="ltr" className="font-ascii-mono">
+                                  {p.barcode}
+                                </span>
+                                {bibVal ? ` · ${bibVal}` : ''}
+                              </div>
+                            </div>
+                            {sizeVal && (
+                              <span className="text-sm font-bold font-ascii-mono text-emerald-700 dark:text-emerald-400 shrink-0">
+                                {sizeVal}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
 
-                    {/* Active Role(s) Action Buttons with Sequential Prerequisite Guards */}
-                    <div className="space-y-2.5">
-                      <h3 className="text-xs sm:text-sm font-bold text-slate-700 dark:text-neutral-300">
-                        {activeRoleItems.length === 1
-                          ? `الوظيفة الحالية: ${activeRoleItems[0].name}`
-                          : `المهام المخصصة (${organizer.boothName || organizer.name})`}
-                      </h3>
+              {/* Quiet Footer */}
+              <div className="text-center pt-6">
+                <button
+                  type="button"
+                  onClick={handleClearSession}
+                  className="text-xs text-slate-400 dark:text-neutral-600 hover:text-slate-600 dark:hover:text-neutral-400 py-2"
+                >
+                  تغيير الرابط
+                </button>
+              </div>
+            </div>
 
-                      {activeRoleItems.length === 0 ? (
-                        <div className="rounded-2xl border border-slate-200 dark:border-neutral-800 p-4 text-sm text-slate-500 dark:text-neutral-400">
-                          لم يتم تعيين مهام لهذا المنظم في هذا الإيفنت.
+            {/* Post-Scan / Post-Search Clean Participant Card */}
+            <AnimatePresence mode="wait">
+              {selectedParticipant &&
+                (() => {
+                  const { displayName, primaryFields, extraFields } =
+                    partitionParticipantDisplayFields(selectedParticipant, eventData);
+                  const targetItem = activeRoleItems[0];
+
+                  return (
+                    <motion.div
+                      key={selectedParticipant.barcode}
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.15 }}
+                      data-testid="participant-full-card"
+                      className="min-w-0 space-y-4"
+                    >
+                      <div className="rounded-3xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-4 sm:p-5 shadow-sm space-y-4 min-w-0 overflow-hidden">
+                        {/* Runner Name + Quiet Barcode */}
+                        <div className="flex items-start justify-between gap-3 min-w-0">
+                          <div className="min-w-0 flex-1">
+                            <h2 className="text-2xl font-bold text-slate-900 dark:text-white leading-tight overflow-x-auto whitespace-nowrap">
+                              {displayName}
+                            </h2>
+                            <div
+                              dir="ltr"
+                              className="text-xs font-ascii-mono text-slate-500 dark:text-neutral-400 mt-1 text-right"
+                            >
+                              {selectedParticipant.barcode}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleBackToSearch}
+                            aria-label="إغلاق"
+                            className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-neutral-900 text-slate-600 dark:text-neutral-300 hover:bg-slate-200 dark:hover:bg-neutral-800 flex items-center justify-center shrink-0"
+                          >
+                            <X className="w-5 h-5" />
+                          </button>
                         </div>
-                      ) : (
-                        activeRoleItems.map((item) => {
-                          const delivered = selectedParticipant.deliveries?.[item.id];
+
+                        {/* Delivery Status / Auto-Deliver 10s Undo Banner */}
+                        {!targetItem ? (
+                          <div className="rounded-2xl border border-slate-200 dark:border-neutral-800 p-4 text-sm text-slate-500 dark:text-neutral-400">
+                            لم يتم تعيين مهمة لهذا المنظم.
+                          </div>
+                        ) : (() => {
+                          const isThisJustDelivered =
+                            justDelivered !== null &&
+                            justDelivered.barcode === selectedParticipant.barcode &&
+                            justDelivered.itemId === targetItem.id;
+                          const remainingMs = isThisJustDelivered
+                            ? Math.max(0, justDelivered.expiresAt - undoNowMs)
+                            : 0;
+                          const remainingSec = Math.ceil(remainingMs / 1000);
+                          const canUndoNow = isThisJustDelivered && remainingMs > 0;
+
+                          if (isThisJustDelivered) {
+                            return (
+                              <div
+                                data-testid={`auto-delivered-${targetItem.id}`}
+                                className="rounded-2xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 p-3.5 space-y-3"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200 font-bold text-base">
+                                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                    <span>
+                                      {justDelivered.viaOffline
+                                        ? `تم تسليم ${targetItem.name} (أوفلاين)`
+                                        : `تم تسليم ${targetItem.name}`}
+                                    </span>
+                                  </div>
+                                  {canUndoNow && (
+                                    <span className="text-xs font-bold font-mono-num text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                                      {remainingSec} ث
+                                    </span>
+                                  )}
+                                </div>
+
+                                {canUndoNow && (
+                                  <button
+                                    type="button"
+                                    data-testid="cancel-delivery-btn"
+                                    disabled={undoingId === targetItem.id}
+                                    onClick={() => void handleUndoDelivery(targetItem)}
+                                    className="w-full rounded-xl border border-red-300 dark:border-red-700 bg-white dark:bg-neutral-900 hover:bg-red-50 dark:hover:bg-red-950/60 text-red-700 dark:text-red-300 font-bold text-sm py-2.5 px-4 min-h-[46px] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                                  >
+                                    <RotateCcw className="w-4 h-4 shrink-0" />
+                                    <span>
+                                      {undoingId === targetItem.id
+                                        ? 'جاري الإلغاء...'
+                                        : `إلغاء التسليم (${remainingSec})`}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          const delivered = selectedParticipant.deliveries?.[targetItem.id];
                           if (delivered && delivered.status === 'delivered') {
                             return (
                               <div
-                                key={item.id}
-                                data-testid={`locked-item-${item.id}`}
+                                data-testid={`locked-item-${targetItem.id}`}
                                 className="rounded-2xl border-2 border-red-500 dark:border-red-600 bg-red-50 dark:bg-red-950/70 p-3.5 text-red-950 dark:text-red-100"
                               >
                                 <div className="flex items-center gap-2 text-base font-bold">
                                   <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0" />
-                                  <span>⚠️ تم تسليم {item.name} مسبقاً!</span>
+                                  <span>تم تسليم {targetItem.name} مسبقاً</span>
                                 </div>
-                                <div className="mt-1 text-sm font-semibold text-red-800 dark:text-red-200 font-mono-num">
-                                  بواسطة: {delivered.deliveredByOrganizerName} — الساعة{' '}
+                                <div className="mt-1 text-xs font-semibold text-red-800 dark:text-red-200 font-mono-num">
+                                  {delivered.deliveredByOrganizerName} ·{' '}
                                   {formatArabicTime(delivered.deliveredAt)}
                                 </div>
                               </div>
                             );
                           }
 
-                          const prereqItem = getPrerequisiteItem(item, eventData.deliverableItems);
+                          const prereqItem = getPrerequisiteItem(
+                            targetItem,
+                            eventData.deliverableItems
+                          );
                           const prereqOk = isPrerequisiteMet(
                             selectedParticipant,
-                            item,
+                            targetItem,
                             eventData.deliverableItems
                           );
 
                           if (prereqItem && !prereqOk) {
                             return (
                               <div
-                                key={item.id}
-                                data-testid={`prereq-blocked-${item.id}`}
-                                className="rounded-2xl border-2 border-amber-500 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/60 p-3.5 text-amber-950 dark:text-amber-100"
+                                data-testid={`prereq-blocked-${targetItem.id}`}
+                                className="rounded-2xl border border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/60 p-3.5 text-amber-950 dark:text-amber-100"
                               >
-                                <div className="flex items-center gap-2 text-base font-bold">
-                                  <Link2 className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0" />
-                                  <span>⛔ لا يمكن تسليم {item.name} الآن</span>
-                                </div>
-                                <div className="mt-1 text-sm font-semibold text-amber-900 dark:text-amber-200">
-                                  يجب إتمام &quot;{prereqItem.name}&quot; لهذا المتسابق أولاً.
+                                <div className="flex items-center gap-2 text-sm font-bold">
+                                  <Link2 className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                                  <span>يجب تسليم &quot;{prereqItem.name}&quot; أولاً</span>
                                 </div>
                               </div>
                             );
@@ -1367,98 +1490,131 @@ export const OrganizerScannerApp: React.FC = () => {
 
                           return (
                             <button
-                              key={item.id}
                               type="button"
-                              disabled={deliveringId === item.id}
-                              data-testid={`deliver-btn-${item.id}`}
-                              onClick={() => void handleConfirmDelivery(item)}
-                              className="w-full rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-lg py-3.5 px-5 min-h-[56px] flex items-center justify-center gap-2.5 shadow-sm transition-all disabled:opacity-60"
+                              disabled={deliveringId === targetItem.id}
+                              data-testid={`deliver-btn-${targetItem.id}`}
+                              onClick={() => void handleConfirmDelivery(targetItem)}
+                              className="w-full rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-base py-3.5 px-5 min-h-[54px] flex items-center justify-center gap-2 shadow-sm transition-all disabled:opacity-60"
                             >
-                              <ShieldCheck className="w-6 h-6 shrink-0" />
+                              <ShieldCheck className="w-5 h-5 shrink-0" />
                               <span>
-                                {deliveringId === item.id
+                                {deliveringId === targetItem.id
                                   ? 'جاري التسليم...'
-                                  : `✅ تأكيد تسليم ${item.name}`}
+                                  : `تأكيد تسليم ${targetItem.name}`}
                               </span>
                             </button>
                           );
-                        })
-                      )}
-                    </div>
+                        })()}
 
-                    </div>
+                        {/* Basic / Primary Participant Info */}
+                        {primaryFields.length > 0 && (
+                          <div
+                            data-testid="primary-fields-grid"
+                            className="grid grid-cols-2 gap-2.5 pt-1"
+                          >
+                            {primaryFields.map((entry) => (
+                              <div
+                                key={entry.key}
+                                className={`rounded-2xl p-3 border min-w-0 overflow-hidden ${
+                                  entry.isHighlight
+                                    ? 'bg-slate-900 dark:bg-neutral-900 text-white border-slate-800 dark:border-neutral-700'
+                                    : 'bg-slate-50 dark:bg-black text-slate-900 dark:text-white border-slate-200 dark:border-neutral-800'
+                                }`}
+                              >
+                                <div
+                                  className={`text-xs font-semibold overflow-x-auto whitespace-nowrap ${
+                                    entry.isHighlight
+                                      ? 'text-slate-300 dark:text-neutral-400'
+                                      : 'text-slate-500 dark:text-neutral-400'
+                                  }`}
+                                >
+                                  {entry.label}
+                                </div>
+                                <div
+                                  className={`mt-1 font-bold overflow-x-auto whitespace-nowrap ${
+                                    entry.isHighlight
+                                      ? 'text-xl font-mono-num text-emerald-400'
+                                      : 'text-sm font-mono-num'
+                                  }`}
+                                >
+                                  {entry.value}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
-                    {/* Mapped Display Fields */}
-                    {visibleFields.length > 0 && (
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
-                        {visibleFields.map((field) => {
-                          const value = selectedParticipant.dynamicData[field];
-                          const label = eventData.displayLabels?.[field] || field;
-                          const isHighlight = /مقاس|size|تيشيرت|صدر|bib/i.test(field);
-                          return (
-                            <div
-                              key={field}
-                              className={`rounded-2xl p-3 sm:p-4 border min-w-0 overflow-hidden ${
-                                isHighlight
-                                  ? 'bg-slate-900 dark:bg-neutral-900 text-white border-slate-800 dark:border-neutral-700'
-                                  : 'bg-slate-50 dark:bg-black text-slate-900 dark:text-white border-slate-200 dark:border-neutral-800'
-                              }`}
+                        {/* Tidy Expandable Extra Info Button & Grid */}
+                        {extraFields.length > 0 && (
+                          <div className="pt-1 space-y-2.5">
+                            <button
+                              type="button"
+                              data-testid="toggle-extra-info-btn"
+                              onClick={() => setExtraInfoOpen((prev) => !prev)}
+                              className="w-full rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-black hover:bg-slate-100 dark:hover:bg-neutral-900 px-3.5 py-2.5 text-xs font-bold text-slate-700 dark:text-neutral-300 flex items-center justify-between min-h-[44px] transition-colors"
                             >
-                              <div
-                                className={`text-xs font-semibold overflow-x-auto whitespace-nowrap ${
-                                  isHighlight
-                                    ? 'text-slate-300 dark:text-neutral-400'
-                                    : 'text-slate-500 dark:text-neutral-400'
+                              <span>معلومات إضافية ({extraFields.length})</span>
+                              <ChevronDown
+                                className={`w-4 h-4 transition-transform ${
+                                  extraInfoOpen ? 'rotate-180' : ''
                                 }`}
-                              >
-                                {label}
-                              </div>
-                              <div
-                                className={`mt-1 font-bold overflow-x-auto whitespace-nowrap ${
-                                  isHighlight
-                                    ? 'text-xl sm:text-2xl font-mono-num text-emerald-400'
-                                    : 'text-sm sm:text-base font-mono-num'
-                                }`}
-                              >
-                                {value}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </motion.div>
-                );
-              })() : (
-                <div className="rounded-3xl border border-dashed border-slate-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-8 text-center">
-                  <UserCheck className="w-12 h-12 text-emerald-600 dark:text-emerald-400 mx-auto mb-3" />
-                  <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                    {participants.length === 0
-                      ? 'لا يوجد متسابقون في هذا الإيفنت بعد'
-                      : 'في انتظار مسح باركود المتسابق'}
-                  </h2>
-                  <p className="mt-1.5 text-sm text-slate-500 dark:text-neutral-400 max-w-md mx-auto leading-relaxed">
-                    {participants.length === 0
-                      ? 'سيظهر المتسابقون هنا فور إضافتهم من لوحة الإدارة.'
-                      : 'امسح الباركود بالكاميرا أو ابحث بالاسم أو رقم الصدر أو آخر 4 أرقام من الموبايل لعرض البطاقة وتأكيد التسليم.'}
-                  </p>
-                </div>
-              )}
-            </AnimatePresence>
+                              />
+                            </button>
 
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-neutral-500 px-1 pt-2">
-              <span>{organizer.boothName || eventData.name} · محفوظ محلياً على الهاتف</span>
-              <button
-                type="button"
-                onClick={handleClearSession}
-                className="underline underline-offset-4 hover:text-slate-800 dark:hover:text-neutral-200 py-1"
-              >
-                مسح الجلسة
-              </button>
-            </div>
+                            {extraInfoOpen && (
+                              <div
+                                data-testid="extra-fields-grid"
+                                className="grid grid-cols-2 gap-2.5"
+                              >
+                                {extraFields.map((entry) => (
+                                  <div
+                                    key={entry.key}
+                                    className="rounded-xl p-3 border border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-black min-w-0 overflow-hidden"
+                                  >
+                                    <div className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400 overflow-x-auto whitespace-nowrap">
+                                      {entry.label}
+                                    </div>
+                                    <div className="mt-0.5 text-sm font-bold font-mono-num text-slate-900 dark:text-white overflow-x-auto whitespace-nowrap">
+                                      {entry.value}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Fast Bottom Thumb-Zone Action Bar */}
+                      <div
+                        data-testid="post-scan-top-bar"
+                        className="flex items-center gap-2.5"
+                      >
+                        <button
+                          type="button"
+                          data-testid="reopen-camera-btn"
+                          onClick={handleReopenCamera}
+                          className="flex-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.985] text-white font-bold text-base py-3.5 px-5 min-h-[54px] shadow-sm transition-all"
+                        >
+                          <Camera className="w-5 h-5 shrink-0" />
+                          <span>فتح الكاميرا للمتسابق التالي</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="back-to-search-btn"
+                          onClick={handleBackToSearch}
+                          aria-label="رجوع للبحث"
+                          className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-800 dark:text-neutral-100 font-bold text-sm py-3.5 px-4 min-h-[54px] shrink-0"
+                        >
+                          <Search className="w-4 h-4 shrink-0" />
+                          <span>بحث</span>
+                        </button>
+                      </div>
+                    </motion.div>
+                  );
+                })()}
+            </AnimatePresence>
           </div>
-        </div>
-          </>
         )}
       </main>
     </div>
